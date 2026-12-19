@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b0d10">
-<title>PEKALOG LAB v0.32｜朝イチ予想精度検証</title>
+<title>PEKALOG LAB v0.34｜閉店時刻・朝イチ集計修正</title>
 <style>
 :root{
  --bg:#0b0d10;--panel:#151922;--panel2:#0f1319;--line:#2a313d;--text:#f7f8fb;--muted:#96a0af;
@@ -417,7 +417,7 @@ function pekaAutoCloseEvidence(r){
  return {sourceUpdated:r.updated,collectedAt:new Date(collectedMs).toISOString(),kind:jstCaptureDate>r.date?'翌日以降の取得':'閉店時間帯の取得'};
 }
 function pekaIsFinal(r){return r?.isFinal===true||r?.snapshotType==='historical-final'||r?.finalEvidence==='user-confirmed-post-close'||r?.finalEvidence==='inferred-source-post-2230'||!!pekaAutoCloseEvidence(r)}
-function pekaFinalRank(r){return r?.isFinal===true||r?.snapshotType==='historical-final'||r?.finalEvidence==='user-confirmed-post-close'?2:(pekaAutoCloseEvidence(r)?1:0)}
+function pekaFinalRank(r){if(r?.snapshotType==='post-close-inferred'||r?.finalEvidence==='inferred-source-post-2230')return 1;return r?.isFinal===true||r?.snapshotType==='historical-final'||r?.finalEvidence==='user-confirmed-post-close'?2:(pekaAutoCloseEvidence(r)?1:0)}
 function pekaEffectiveRow(r){
  const evidence=pekaAutoCloseEvidence(r);
  if(!evidence)return r;
@@ -425,12 +425,70 @@ function pekaEffectiveRow(r){
 }
 function pekaMachine(m){return String(m??'').trim().replace(/^0+(?=\d)/,'')}
 function pekaValidDate(d){return /^\d{4}-\d{2}-\d{2}$/.test(String(d||''))}
+/* v0.34: clock evidence is for analysis only, never a finalized result.
+   Operating-time assumptions (JST): 22:30 closing, 09:00 opening.
+   The data's business date must already be known; never shift dates by guessing. */
+function pekaClockCloseEvidence(r){
+ if(!r||r.demo||r.isDemo||r.source!=='pscube-dom-collector'||r.snapshotType!=='live'||r.captureTimeVerified===false||!pekaValidDate(r.date)||r.diff==null||r.diff===''||!Number.isFinite(Number(r.diff)))return null;
+ const ms=Number(r.ts);if(!Number.isFinite(ms)||ms<=0)return null;
+ const date=new Date(ms+9*3600000);if(!Number.isFinite(date.getTime()))return null;
+ const capturedDay=date.toISOString().slice(0,10),minute=date.getUTCHours()*60+date.getUTCMinutes();
+ const reported=String(r.updated||'').match(/^(\d{4})[\/-](\d{2})[\/-](\d{2})/);
+ if(reported&&reported.slice(1,4).join('-')!==r.date)return null;
+ if(capturedDay===r.date&&minute>=22*60+30)return '当日閉店時間帯';
+ if(capturedDay===addDaysISO(r.date,1)&&minute<9*60)return '翌日開店前';
+ return null;
+}
+function pekaIsAnalysisClose(r){return pekaIsFinal(r)||!!pekaClockCloseEvidence(r)}
+function pekaAnalysisRank(r){const rank=pekaFinalRank(r);return rank|| (pekaClockCloseEvidence(r)?0.5:0)}
+function pekaCloseLabel(r){return pekaFinalRank(r)===2?'閉店':pekaIsAnalysisClose(r)?'閉店推定':'LIVE/暫定'}
 function pekaCanonicalRows(){const map=new Map();for(const s of lab.snapshots||[]){
  if(!s||!pekaValidDate(s.date)||!PEKA_TARGET_MACHINES.has(pekaMachine(s.machine))||s.demo||s.isDemo)continue;
  const k=s.date+'|'+pekaMachine(s.machine),old=map.get(k);
- if(!old||(pekaIsFinal(s)&&!pekaIsFinal(old))||(pekaIsFinal(s)===pekaIsFinal(old)&&Number(s.ts||0)>Number(old.ts||0)))map.set(k,s);
+ if(!old||pekaAnalysisRank(s)>pekaAnalysisRank(old)||(pekaAnalysisRank(s)===pekaAnalysisRank(old)&&Number(s.ts||0)>Number(old.ts||0)))map.set(k,s);
  }return [...map.values()].map(pekaEffectiveRow).sort((a,b)=>(a.date+pekaMachine(a.machine)).localeCompare(b.date+pekaMachine(b.machine)))}
 function finalRows(){return pekaCanonicalRows().map(transitionNormalizeRow)}
+/* v0.33: read-only daily store statistics. Never change a stored final flag. */
+function pekaStoreRows(){return pekaCanonicalRows().map(transitionNormalizeRow)}
+function pekaDailyTotals(rows){
+ const by=new Map(),seen=new Set();
+ for(const r of rows){
+  const key=r.date+'|'+pekaMachine(r.machine);
+  if(seen.has(key))continue;seen.add(key);
+  let d=by.get(r.date);
+  if(!d){d={date:r.date,n:0,observed:0,sum:null,positive:0,closedN:0,closedSum:0,inferredN:0,analysisN:0,clockN:0,rows:[]};by.set(r.date,d)}
+  d.observed++;
+  const v=r.diff===null||r.diff===undefined||r.diff===''?NaN:Number(r.diff);
+  if(!Number.isFinite(v))continue;
+  d.n++;d.sum=(d.sum??0)+v;d.rows.push(r);if(v>0)d.positive++;
+  if(pekaIsFinal(r)){d.closedN++;d.closedSum+=v;if(pekaFinalRank(r)===1)d.inferredN++}
+  if(pekaIsAnalysisClose(r)){d.analysisN++;if(!pekaIsFinal(r))d.clockN++}
+ }
+ return by;
+}
+function pekaStoreDayStatus(d,asOf){
+ if(!d?.n)return {included:false,label:'未取得',reason:'差枚データなし'};
+ const provisional=d.closedN<d.n;
+ if(d.date>=asOf)return {included:false,label:'当日LIVE',reason:'当日・未来日は対象外'};
+ if(d.n<18)return {included:false,label:'部分収集',reason:'差枚18台未満'};
+ if(d.analysisN<18&&d.n<PEKA_TARGET_MACHINES.size)return {included:false,label:'暫定・対象外',reason:'閉店扱い18台未満・全23台未取得'};
+ if(provisional)return {included:true,label:d.analysisN===d.n?'閉店時刻推定':'暫定',reason:'時刻推定 '+d.clockN+'台／閉店根拠なし '+(d.n-d.analysisN)+'台（参考集計のみ）'};
+ return {included:true,label:d.inferredN?'閉店推定含む':'閉店',reason:d.inferredN?'時刻による閉店推定 '+d.inferredN+'台':'全取得差枚が閉店扱い'};
+}
+function pekaRhythmWindow(by,end,days,asOf){
+ const entries=Array.from({length:days},(_,i)=>{
+  const date=addDaysISO(end,i-days+1),d=by.get(date),status=pekaStoreDayStatus(d,asOf);
+  return {date,d,...status};
+ });
+ const included=entries.filter(e=>e.included);
+ const positive=included.filter(e=>e.d.sum>0).length,negative=included.filter(e=>e.d.sum<0).length;
+ const average=included.length?included.reduce((n,e)=>n+e.d.sum/e.d.n,0)/included.length:null;
+ const total=included.length?included.reduce((n,e)=>n+e.d.sum,0):null;
+ const provisional=included.filter(e=>e.d.closedN<e.d.n).length;
+ const closedOnly=entries.filter(e=>e.d?.closedN>=18&&e.date<asOf);
+ const closedAverage=closedOnly.length?closedOnly.reduce((n,e)=>n+e.d.closedSum/e.d.closedN,0)/closedOnly.length:null;
+ return {entries,included,positive,negative,zero:included.length-positive-negative,average,total,provisional,closedDays:closedOnly.length,closedAverage,closedPositive:closedOnly.filter(e=>e.d.closedSum>0).length};
+}
 function rowsByDate(){const m={};for(const r of finalRows())(m[r.date]??=[]).push(r);return m}
 function latestSnapshot(date,machine){return (lab.snapshots||[]).filter(x=>x.date===date&&normMachine(x.machine)===normMachine(machine)).sort((a,b)=>Number(a.ts||0)-Number(b.ts||0)).at(-1)||null}
 function nearestSnapshot(date,machine,ts){const a=(lab.snapshots||[]).filter(x=>x.date===date&&normMachine(x.machine)===normMachine(machine)&&x.ts).sort((x,y)=>Math.abs(x.ts-ts)-Math.abs(y.ts-ts));return a[0]||null}
@@ -859,7 +917,7 @@ function bundleSnapshot(rec,date,statKey,graphKey,isFinal){
   currentGame:statKey==='today'?nval(rec?.currentGame):null,
   historyCount:hist.length,lastBonus:hist[0]||null,history:hist,
   graphMode:'svg-dom-estimate',diffEstimated:true,
-  updated:rec?.updated||null,source:'pscube-dom-collector',
+  updated:rec?.updated||null,source:'pscube-dom-collector',captureTimeVerified:!isFinal&&Number.isFinite(cap),
   isFinal,snapshotType:isFinal?'historical-final':'live'
  };
 }
@@ -895,7 +953,7 @@ async function collectorToSnapshots(pkg){
  if(snaps.length)await mergeData({snapshots:snaps});
  return {count:snaps.length,graphOk,histOk,errors,total:rows.length};
 }
-function collectorStatusText(r){if(r.bundle)return `✅ <strong>${r.machineCount}台の収集完了</strong>。本日LIVE＋1日前＋2日前を合わせて <strong>${r.count}件</strong> LABへ追加。差枚解析 ${r.graphOk}件 ／ 履歴 ${r.histOk}台。<br><span class="tiny">本日はLIVE、1日前・2日前は閉店データとして保存。翌日の収集で前日の閉店値が自動的に確定していく。</span>`;return `✅ <strong>${r.count}/${r.total}台をLABへ追加</strong>。履歴 ${r.histOk}台${r.graphOk?` ／ 差枚解析 ${r.graphOk}台`:''}${r.errors?` ／ 失敗 ${r.errors}台`:''}。${r.graphOk?'1000/2000枚分析へそのまま反映したよ。':'差枚はグラフ点列の解析が通った台から自動反映する。'}`}
+function collectorStatusText(r){if(r.bundle)return `✅ <strong>${r.machineCount}台の収集完了</strong>。本日LIVE＋1日前＋2日前を合わせて <strong>${r.count}件</strong> LABへ追加。差枚解析 ${r.graphOk}件 ／ 履歴 ${r.histOk}台。<br><span class="tiny">本日欄はLIVEとして保存。日付と取得時刻が閉店時間帯に合えば分析用の閉店推定として使用。1日前・2日前の正式履歴が優先されます。</span>`;return `✅ <strong>${r.count}/${r.total}台をLABへ追加</strong>。履歴 ${r.histOk}台${r.graphOk?` ／ 差枚解析 ${r.graphOk}台`:''}${r.errors?` ／ 失敗 ${r.errors}台`:''}。${r.graphOk?'1000/2000枚分析へそのまま反映したよ。':'差枚はグラフ点列の解析が通った台から自動反映する。'}`}
 
 function saveImportMeta(j,r,source){
  const meta={
@@ -964,28 +1022,13 @@ nav();$('saveHyp').onclick=saveHyp;$('jsonFile').onchange=importFile;$('collecto
 
 // ===== PEKALOG LAB v0.16 : recommendation fix, preserves saved data =====
 (function () {
-  const isClosedRecord = r => r?.isFinal === true || r?.snapshotType === 'historical-final';
+  const isClosedRecord = r => pekaIsAnalysisClose(r);
   const oldDate = todayJST;
   const jstDate = () => oldDate();
   const gapDays = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
 
   // For past dates, prefer final historical records over a later-imported LIVE row.
-  finalRows = function () {
-    const selected = new Map(), currentDate = jstDate();
-    for (const row of lab.snapshots || []) {
-      if (!row?.date || !row.machine) continue;
-      const key = row.date + '|' + normMachine(row.machine);
-      const old = selected.get(key);
-      if (!old) { selected.set(key, row); continue; }
-      const past = row.date < currentDate;
-      if (past && isClosedRecord(old) !== isClosedRecord(row)) {
-        if (isClosedRecord(row)) selected.set(key, row);
-      } else if (Number(row.ts || 0) >= Number(old.ts || 0)) {
-        selected.set(key, row);
-      }
-    }
-    return [...selected.values()].map(transitionNormalizeRow).sort((a,b) => (a.date+a.machine).localeCompare(b.date+b.machine));
-  };
+  finalRows = function () {return pekaStoreRows()};
 
   function morningRanking(date) {
     const byMachine = new Map();
@@ -1119,10 +1162,10 @@ const escHTML=esc;
 const FMT=n=>n==null?'—':(n>0?'+':'')+Math.round(n).toLocaleString('ja-JP');
 const dateBack=(d,n)=>addDaysISO(d,-n);
 const weekday=d=>['日','月','火','水','木','金','土'][new Date(d+'T12:00:00Z').getUTCDay()];
-const isClosed=r=>r?.isFinal===true||r?.snapshotType==='historical-final';
+const isClosed=r=>pekaIsAnalysisClose(r);
 const isHana=r=>String(r?.modelName||'').normalize('NFKC').includes('ハナハナ');
 const filtered=(r,m)=>m==='all'||(m==='hana'?isHana(r):r.model===m);
-const safeRows=()=>finalRows().filter(r=>known.has(normMachine(r.machine))&&!r.demo&&/^\d{4}-\d{2}-\d{2}$/.test(r.date||''));
+const safeRows=()=>pekaStoreRows().filter(r=>known.has(normMachine(r.machine))&&!r.demo&&/^\d{4}-\d{2}-\d{2}$/.test(r.date||''));
 function datesAndRows(days){
  const rows=safeRows(), newest=rows.map(x=>x.date).sort().at(-1)||todayJST();
  const map=new Map();for(const r of rows)map.set(r.date+'|'+normMachine(r.machine),r);
@@ -1189,15 +1232,13 @@ function renderTrend(){
  table.innerHTML='<div class="tablewrap"><table><thead><tr><th>日付</th><th>機種</th><th>BB</th><th>RB</th><th>合算</th><th>推定差枚</th><th>区分</th></tr></thead><tbody>'
  +items.map(({date,r,excluded})=>{if(!r)return `<tr><td>${labelDate(date)}(${weekday(date)})</td><td colspan="6" style="text-align:center;color:#8694a7">${excluded?"旧機種の記録（対象外）":"未取得"}</td></tr>`;
  const g=dnum(r.totalG),hits=Number(r.big||0)+Number(r.reg||0),co=hits&&g!=null?'1/'+(g/hits).toFixed(1):'—';const dif=dnum(r.diff);
- return `<tr><td>${labelDate(date)}(${weekday(date)})${isEventDate(date)?' ⭐':''}</td><td>${esc(MODELS[r.model]||r.modelName||'不明')}</td><td>${fmt(r.big)}</td><td>${fmt(r.reg)}</td><td>${co}</td><td class="${dif>=0?'pos':'neg'}">${dif==null?'—':FMT(dif)}</td><td>${isClosed(r)?'閉店':'LIVE/暫定'}</td></tr>`;
+ return `<tr><td>${labelDate(date)}(${weekday(date)})${isEventDate(date)?' ⭐':''}</td><td>${esc(MODELS[r.model]||r.modelName||'不明')}</td><td>${fmt(r.big)}</td><td>${fmt(r.reg)}</td><td>${co}</td><td class="${dif>=0?'pos':'neg'}">${dif==null?'—':FMT(dif)}</td><td>${pekaCloseLabel(r)}</td></tr>`;
  }).join('')+'</tbody></table></div>';
  hint.textContent=`${transitionHistoryMode==='number'?'台番号継続（旧機種を含む）':'現機種区間のみ'} ／ 直近${trendDays}日（${dates[0]}〜${newest}）・推定差枚。未取得日は0枚に置き換えません。LIVE値は翌日の閉店データ収集で確定します。`;
 }
 function daySummary(rows,date,model){
- const relevant=rows.filter(r=>r.date===date&&filtered(r,model));
- const withDiff=relevant.filter(r=>dnum(r.diff)!==null),sum=withDiff.reduce((s,r)=>s+Number(r.diff),0);
- const pos=withDiff.filter(r=>Number(r.diff)>0).length;
- return {date,n:withDiff.length,observed:relevant.length,sum:withDiff.length?sum:null,pos,closed:withDiff.every(isClosed)&&withDiff.length>0,rows:withDiff};
+ const d=pekaDailyTotals(rows.filter(r=>r.date===date&&filtered(r,model))).get(date);
+ return {date,n:d?.n||0,observed:d?.observed||0,sum:d?.sum??null,pos:d?.positive||0,closed:!!d?.n&&d.analysisN===d.n,inferred:(d?.inferredN||0)+(d?.clockN||0),rows:d?.rows||[]};
 }
 function renderCondition(){
  const graph=$('conditionGraph'),stats=$('conditionStats'),table=$('conditionTable'),details=$('conditionModels'),note=$('conditionNote');
@@ -1207,17 +1248,17 @@ function renderCondition(){
  const totalTarget=model==='all'?target.length:model==='hana'?1:target.filter(m=>{const r=rows.filter(x=>x.machine===m).at(-1);return r&&filtered(r,model)}).length;
  const latestCoverage=last?`${last.n}/${totalTarget||'?' }台`:'—';
  stats.innerHTML=statBox('期間中の推定差枚合計',have.length?FMT(sum)+'枚':'—',`${have.length}/${conditionDays}日、対象機種の取得済みデータ`)
- +statBox('最新取得日 '+(last?labelDate(last.date):''),last?FMT(last.sum)+'枚':'—',`${latestCoverage} / ${last?.closed?'閉店':'LIVE・暫定含む'}`)
+ +statBox('最新取得日 '+(last?labelDate(last.date):''),last?FMT(last.sum)+'枚':'—',`${latestCoverage} / ${last?.closed?(last.inferred?'閉店推定含む':'閉店'):'LIVE・暫定含む'}`)
  +statBox('最新日のプラス台率',last?ratioText(last.pos,last.n):'—',last?`${last.pos}/${last.n}台（差枚判明台）`:'未取得');
  graph.innerHTML=renderBars(summaries.map(s=>({date:s.date,v:s.sum,event:isEventDate(s.date),n:s.n})));
  table.innerHTML='<div class="tablewrap"><table><thead><tr><th>日付</th><th>推定差枚合計</th><th>プラス台</th><th>集計数</th><th>状態</th></tr></thead><tbody>'
- +summaries.map(s=>`<tr><td>${labelDate(s.date)}(${weekday(s.date)})${isEventDate(s.date)?' ⭐':''}</td><td class="${s.sum>=0?'pos':'neg'}">${s.sum==null?'未取得':FMT(s.sum)+'枚'}</td><td>${s.n?`${s.pos}台 / ${ratioText(s.pos,s.n)}`:'—'}</td><td>${s.n}/${totalTarget||'?'}台</td><td>${!s.n?'なし':s.closed?'閉店':'暫定含む'}</td></tr>`).join('')+'</tbody></table></div>';
+ +summaries.map(s=>`<tr><td>${labelDate(s.date)}(${weekday(s.date)})${isEventDate(s.date)?' ⭐':''}</td><td class="${s.sum>=0?'pos':'neg'}">${s.sum==null?'未取得':FMT(s.sum)+'枚'}</td><td>${s.n?`${s.pos}台 / ${ratioText(s.pos,s.n)}`:'—'}</td><td>${s.n}/${totalTarget||'?'}台</td><td>${!s.n?'なし':s.closed?(s.inferred?'閉店推定含む':'閉店'):'暫定含む'}</td></tr>`).join('')+'</tbody></table></div>';
  if(model==='all'&&last){
    const groups=[['my5','マイジャグV'],['my6','マイジャグVI'],['gogo3','ゴージャグ3'],['neoim','ネオアイム'],['happy3','ハッピー'],['ultra','ウルトラ'],['hana','ハナハナ']];
    details.innerHTML='<div class="tablewrap"><table><thead><tr><th>機種</th><th>推定差枚</th><th>プラス台</th><th>集計</th></tr></thead><tbody>'
    +groups.map(([id,label])=>{const r=daySummary(rows,last.date,id);if(!r.n)return '';return `<tr><td>${label}</td><td class="${r.sum>=0?'pos':'neg'}">${FMT(r.sum)}枚</td><td>${r.pos}/${r.n}台</td><td>${r.n}台</td></tr>`}).join('')+'</tbody></table></div>';
  }else{details.innerHTML='<div class="tiny">機種別内訳は「全23台」を選ぶと表示されるよ。</div>'}
- note.textContent=`直近${conditionDays}日（${dates[0]}〜${newest}）。取得対象は登録23台のうちデータがある台のみ。差枚はグラフ解析による推定値。未取得日・未取得台を0枚や負け扱いにしません。差枚合計は店舗全台の実際の収支ではありません。`;
+ note.textContent=`直近${conditionDays}日（${dates[0]}〜${newest}）。取得対象は登録23台のうちデータがある台のみ。差枚はグラフ解析による推定値。未取得日・未取得台を0枚や負け扱いにしません。差枚合計は店舗全台の実際の収支ではありません。ここは最新取得日（当日LIVE含む）基準、バイオリズムは前日までの参考集計です。`;
 }
 $('trendMachine').addEventListener('change',renderTrend);
 $('conditionModel').addEventListener('change',renderCondition);
@@ -1266,7 +1307,7 @@ const tGraph=EL('trendGraph');tGraph.parentElement.insertAdjacentHTML('afterbegi
 const cGraph=EL('conditionGraph');cGraph.parentElement.insertAdjacentHTML('afterbegin',"\n<div id=\"v18ConditionGraphControl\" class=\"v18-toolbar\">\n <span class=\"v18-title\">グラフの表示</span>\n <button class=\"btn cyan small\" data-v18graph=\"condition\" data-v18type=\"bar\">📊 棒</button><button class=\"btn dark small\" data-v18graph=\"condition\" data-v18type=\"line\">📈 線</button>\n <button class=\"btn cyan small\" data-v18metric=\"condition\" data-v18measure=\"daily\">日別</button><button class=\"btn dark small\" data-v18metric=\"condition\" data-v18measure=\"cumulative\">累積</button>\n</div>");
 condition.insertAdjacentHTML('beforeend',"\n<div class=\"card\" id=\"v18BioPane\">\n <h3>🌙 店のバイオリズム</h3>\n <div class=\"v18-mini\">収集対象23台のお客さん側推定差枚を分析。緑は客側プラス、赤は客側マイナス（店側の回収方向）。</div>\n <div id=\"v18BioStatus\"></div>\n <div id=\"v18BioDetail\" style=\"margin-top:10px\"></div>\n</div>\n<div class=\"card\" id=\"v18CalendarPane\">\n <h3>📅 月間回収カレンダー</h3>\n <div class=\"v18-mini\">客側プラスなら緑、マイナスなら赤。数字は取得できた台の合計で、店の利益ではないよ。</div>\n <div class=\"row\" align=\"center\" justify=\"space-between\" style=\"margin-top:10px;display:flex;align-items:center;gap:8px\">\n <button id=\"v18CalPrev\" class=\"btn dark small\">◀ 前月</button><strong id=\"v18CalTitle\"></strong><button id=\"v18CalNext\" class=\"btn dark small\">翌月 ▶</button></div>\n <div id=\"v18Calendar\" class=\"v18-cal\"></div><div id=\"v18CalNote\" class=\"v18-chart-hint\"></div>\n</div>\n<div class=\"card\" id=\"v18CyclePane\">\n <h3>🔥 22日前後の回収周期</h3>\n <div class=\"v18-mini\">過去の特定日を起点に前後7日を比較。月ごとに同じ日付位置の実績を重ねて見るよ。</div>\n <div id=\"v18CycleSummary\" style=\"margin-top:9px\"></div><div id=\"v18CycleList\"></div>\n</div>\n");
 const today=todayJST();
-function relevantRows(){return finalRows().filter(r=>r&&v18TargetSet.has(normMachine(r.machine))&&!r.demo&&/^\d{4}-\d{2}-\d{2}$/.test(String(r.date)))}
+function relevantRows(){return pekaStoreRows().filter(r=>r&&v18TargetSet.has(normMachine(r.machine))&&!r.demo&&/^\d{4}-\d{2}-\d{2}$/.test(String(r.date)))}
 function snapshot(){const rows=relevantRows();const latest=rows.map(r=>r.date).sort().at(-1)||today;return {rows,latest}}
 function endDates(date,days){return Array.from({length:days},(_,i)=>addDaysISO(date,i-days+1))}
 function machineStats(rows,latest,days){
@@ -1311,15 +1352,15 @@ function displayWatch(){
  setButtons('#v18WatchType button',b=>b.dataset.v18watch===prefs.watchType);
  const dest=EL('v18WatchResults');
  if(prefs.watchType==='morning'){
-  const closedRows=transitionCurrentRows(snapshot().rows.filter(r=>FINAL(r)&&r.date<todayJST()));
-  const latest=closedRows.map(r=>r.date).sort().at(-1)||addDaysISO(todayJST(),-1);
+  const closedRows=transitionCurrentRows(snapshot().rows.filter(r=>pekaIsAnalysisClose(r)&&r.date<todayJST()));
+  const latest=addDaysISO(todayJST(),-1);
   const eligible=machineStats(closedRows,latest,prefs.rankDays).filter(x=>x.eligible);
   const list=eligible.filter(x=>x.games>=1000).map(x=>{
    const avg=x.total/x.n,hitRate=x.comb?Math.max(-2,Math.min(2,145/x.comb-1)):0;
    const adjusted=avg*.6+Math.min(2,x.ratio)*350+hitRate*180 + (x.n/x.days)*90;
    return {...x,adjusted};
   }).sort((a,b)=>b.adjusted-a.adjusted).slice(0,5);
-  let html=`<div class="v18-intro">🌅 <b>朝イチ調査候補（閉店データ基準 ${escapeText(latest)}）</b><br>過去${prefs.rankDays}日の推定差枚・プラス日率・ペカ頻度・取得日数を組み合わせた観察優先リスト。出玉の予測や高設定の判定ではないよ。</div>`;
+  let html=`<div class="v18-intro">🌅 <b>朝イチ調査候補（閉店・時刻推定／期間末 ${escapeText(latest)}）</b><br>過去${prefs.rankDays}日の推定差枚・プラス日率・ペカ頻度・取得日数を組み合わせた観察優先リスト。出玉の予測や高設定の判定ではないよ。</div>`;
   if(!list.length)html+='<div class="v18-empty">十分な確定・回転データがないよ。現時点では無理に候補を作らないね。</div>';
   html+=list.map((r,i)=>`<button class="v18-rankrow" data-v18machine="${escapeText(r.machine)}"><div class="v18-rankmain"><span class="v18-rankno">${i+1}</span><span class="v18-rankname">${escapeText(r.machine)}番　${escapeText(r.model)}</span><span class="v18-rankvalue ${COLOR(r.total)}">${SIGN(r.total)}枚</span></div><div class="v18-rankdetail">プラス${r.positive}/${r.n}日 ／ ペカ頻度 ${r.comb?'1/'+r.comb.toFixed(1):'—'} ／ 取得${r.n}/${prefs.rankDays}日 ／ 資料${r.confidence}<br>選定理由：${r.ratio>=.5?'プラス日が半分以上':'差枚・ペカ頻度などを総合比較'}。次回の結果は未知。</div></button>`).join('');
   dest.innerHTML=html;return;
@@ -1378,8 +1419,8 @@ function graphEntries(which){const {rows,latest}=snapshot();const days=which==='
   for(const date of dates){const r=by.get(date);result.push({date,v:r?VNUM(r.diff):null});}
  }else{
   const model=EL('conditionModel')?.value||'all';
-  for(const date of dates){const x=rows.filter(r=>r.date===date&&(model==='all'||(model==='hana'?String(r.modelName||'').includes('ハナハナ'):r.model===model))).map(r=>VNUM(r.diff)).filter(v=>v!==null);
-   result.push({date,v:x.length?x.reduce((a,b)=>a+b,0):null});}
+   const by=pekaDailyTotals(rows.filter(r=>model==='all'||(model==='hana'?String(r.modelName||'').normalize('NFKC').includes('ハナハナ'):r.model===model)));
+   for(const date of dates)result.push({date,v:by.get(date)?.sum??null});
  }
  return result;
 }
@@ -1394,28 +1435,30 @@ function redrawGraph(which){
  if(hint){const original=(hint.textContent||'').split(' ※累積は')[0].split(' ※未取得日は')[0];hint.dataset.v18Base=original;
   hint.textContent=original+(metric==='cumulative'?' ※累積は取得できた日だけの合計。未取得日は線をつながず、0枚として計算しません。':' ※未取得日は線をつなぎません。');}
 }
-function coverageByDay(rows){const by=new Map();for(const r of rows){let d=by.get(r.date);if(!d){d={date:r.date,n:0,finalCount:0,sum:0,positive:0,closedSum:0,closedN:0};by.set(r.date,d)}
- const v=VNUM(r.diff);if(v==null)continue;d.n++;d.sum+=v;if(v>0)d.positive++;if(FINAL(r)){d.finalCount++;d.closedSum+=v;d.closedN++;}}
- return by;
-}
+function coverageByDay(rows){return pekaDailyTotals(rows)}
 function displayBio(){
- const {rows,latest}=snapshot(),by=coverageByDay(rows),until=latest<today?latest:addDaysISO(today,-1),last7=endDates(until,7),previous=endDates(addDaysISO(until,-7),7);
- const valid=d=>{const s=by.get(d);return s&&s.closedN>=18?s:null};
- const recent=last7.map(valid).filter(Boolean),old=previous.map(valid).filter(Boolean);
- const perMachine=x=>x?.closedN?x.closedSum/x.closedN:null;
- const avg=r=>r.length?r.reduce((sum,d)=>sum+perMachine(d),0)/r.length:null;
- const av=avg(recent),prior=avg(old),good=recent.filter(d=>d.closedSum>0).length;
- const stale=(Date.parse(today+'T00:00:00Z')-Date.parse(until+'T00:00:00Z'))/86400000>3;
- let type='wait',headline='判定保留',detail='直近7日間で、閉店差枚が18台以上揃った日を4日以上必要とします。';
- if(!stale&&recent.length>=4){
-  if(av<=-150&&good/recent.length<=.35){type='warn';headline='⚠️ 客側マイナス強め';detail='直近の確定対象は客側マイナスが多く、1台平均も大きくマイナス。今後の出玉予測ではありません。'}
-  else if(av<0&&good/recent.length<=.4){type='warn';headline='📉 客側マイナス優勢';detail='直近の確定対象はマイナスの日が多い状態。ただし強い回収傾向の基準には未到達。'}
-  else if(av>=100&&good/recent.length>=.6){type='calm';headline='✨ 客側プラス優勢';detail='直近の集計対象では客側プラスの日が比較的多い状態。次回の結果は分かりません。'}
-  else if(av>0&&good/recent.length>=.6){type='calm';headline='📈 客側プラスの日が多め';detail='直近の確定対象ではプラス日がやや優勢。次回の結果は分かりません。'}
-  else{type='wait';headline='🌥️ 判定は拮抗';detail='直近の確定対象では一方向の優勢判定に達していません。'}
- }else if(stale)detail='最新の閉店データが古いため、現在の傾向は判定しないよ。';
+ const asOf=todayJST(),{rows}=snapshot(),by=coverageByDay(rows),until=addDaysISO(asOf,-1);
+ const recent=pekaRhythmWindow(by,until,7,asOf),old=pekaRhythmWindow(by,addDaysISO(until,-7),7,asOf);
+ const av=recent.average,prior=old.average,good=recent.positive,n=recent.included.length;
+ const latest=recent.included.at(-1)?.date,stale=!latest||(Date.parse(asOf+'T00:00:00Z')-Date.parse(latest+'T00:00:00Z'))/86400000>3;
+ let type='wait',headline='判定保留',detail='直近7日間で、比較可能な日を4日以上必要とします。';
+ if(!stale&&n>=4){
+  if(av<=-150&&good/n<=.35){type='warn';headline='⚠️ 客側マイナス強め';detail='平均−150枚以下・プラス日35%以下。'}
+  else if(av<0&&good/n<=.4){type='warn';headline='📉 客側マイナス優勢';detail='平均マイナス・プラス日40%以下。'}
+  else if(av>=100&&good/n>=.6){type='calm';headline='✨ 客側プラス優勢';detail='平均＋100枚以上・プラス日60%以上。'}
+  else if(av>0&&good/n>=.6){type='calm';headline='📈 客側プラスの日が多め';detail='平均プラス・プラス日60%以上。'}
+  else{headline='🌥️ 判定は拮抗';detail='一方向の優勢判定に達していません。'}
+ }else if(stale)detail='最新の比較可能データがないか古いため、現在の傾向は判定しません。';
+ if(recent.provisional){headline+='（暫定含む）';detail+=' 閉店未確認の差枚を含む参考集計です。'}
  EL('v18BioStatus').innerHTML=`<div class="v18-status ${type}"><strong>${headline}</strong><div class="v18-mini" style="margin-top:6px">${detail}</div></div>`;
- EL('v18BioDetail').innerHTML=`<div class="v18-grid"><div class="stat"><div class="k">直近7日・1台あたり平均</div><div class="v ${COLOR(av)}">${av==null?'—':SIGN(av)+'枚'}</div><div class="tiny">閉店18台以上の日 ${recent.length}/7日</div></div><div class="stat"><div class="k">客側プラスの日</div><div class="v">${recent.length?good+'/'+recent.length+'日':'—'}</div><div class="tiny">期間終了 ${escapeText(until)}</div></div><div class="stat"><div class="k">その前の7日・平均</div><div class="v ${COLOR(prior)}">${prior==null?'—':SIGN(prior)+'枚'}</div><div class="tiny">比較可能 ${old.length}/7日</div></div><div class="stat"><div class="k">今の判定条件</div><div class="v" style="font-size:17px">${stale?'期限切れ':recent.length<4?'資料不足':'参考判定'}</div><div class="tiny">全23台のうち閉店18台以上</div></div></div><div class="v18-chart-hint">判定ルール（暫定）：閉店18台以上の集計日が直近7日に4日以上。平均−150枚以下・プラス日35%以下は「マイナス強め」。平均マイナス・プラス日40%以下は「マイナス優勢」。プラス側も平均・プラス日率の2段階で評価。データ未取得・LIVE日は判定から除外。これは次の営業日の予報ではありません。</div>`;
+ const formatWindow=w=>w.included.length?`プラス${w.positive}日 / マイナス${w.negative}日 / ±0 ${w.zero}日`:'—';
+ const details=(w,label)=>`<details style="margin:8px 0"><summary>${label}の内訳（${w.included.length}/7日・暫定${w.provisional}日）</summary>${w.entries.map(e=>`<div class="tiny" style="padding:3px 0">${DATE(e.date)}：${e.d?.n?SIGN(e.d.sum)+'枚 / '+e.d.n+'/23台・閉店扱い'+e.d.closedN+'台':'未取得'} ／ ${e.included?'集計':'除外'}（${e.reason}）</div>`).join('')}</details>`;
+ EL('v18BioDetail').innerHTML=`<div class="v18-grid">
+ <div class="stat"><div class="k">直近7日・1台あたり平均</div><div class="v ${COLOR(av)}">${av==null?'—':SIGN(av)+'枚'}</div><div class="tiny">比較可能 ${n}/7日・合計 ${SIGN(recent.total)}枚</div></div>
+ <div class="stat"><div class="k">客側プラスの日</div><div class="v">${n?good+'/'+n+'日':'—'}</div><div class="tiny">${n?pct(good,n):'—'} ／ ${formatWindow(recent)}</div></div>
+ <div class="stat"><div class="k">その前の7日・平均</div><div class="v ${COLOR(prior)}">${prior==null?'—':SIGN(prior)+'枚'}</div><div class="tiny">比較可能 ${old.included.length}/7日・暫定 ${old.provisional}日<br>${formatWindow(old)}</div></div>
+ <div class="stat"><div class="k">閉店扱いのみ（直近7日）</div><div class="v ${COLOR(recent.closedAverage)}">${recent.closedAverage==null?'—':SIGN(recent.closedAverage)+'枚'}</div><div class="tiny">${recent.closedDays}/7日・プラス ${recent.closedPositive}/${recent.closedDays}日（時刻推定を含む）</div></div></div>
+ <div class="v18-chart-hint">対象期間：${recent.entries[0].date}〜${until}。カレンダーと同じ日別差枚を使用。閉店扱い18台以上の日、または過去日で全23台の差枚が揃った日は参考集計（未確定は暫定表示）。当日・不足日は除外し0枚にしません。±0はプラスにもマイナスにも含めません。これは次の営業日の予報ではありません。</div>${details(recent,'直近7日')}${details(old,'その前の7日')}`;
 }
 function monthString(d){return String(d).slice(0,7)}
 function shiftMonth(m,delta){const [y,mo]=m.split('-').map(Number);const date=new Date(Date.UTC(y,mo-1+delta,1));return date.getUTCFullYear()+'-'+String(date.getUTCMonth()+1).padStart(2,'0')}
@@ -1427,13 +1470,14 @@ function displayCalendar(){
  let html=['日','月','火','水','木','金','土'].map(x=>`<div class="v18-calhdr">${x}</div>`).join('');
  for(let i=0;i<first;i++)html+='<div></div>';
  for(let day=1;day<=days;day++){
- const d=m+'-'+String(day).padStart(2,'0'),s=by.get(d),full=s?.n>=18,val=s?.n?s.sum:null;
- const isEvent=isEventDate(d),part=s?.n&&!full;
- html+=`<div class="v18-day ${s?.n?(val>=0?'v18-pos':'v18-neg'):'v18-missing'} ${part?'v18-part':''} ${isEvent?'v18-event':''}" title="${escapeText(d)} ${val===null?'未取得':SIGN(val)+'枚'} ${s?.n||0}/23台"><span class="v18-daynum">${day}${isEvent?'★':''}</span><span class="v18-daydiff">${val===null?'未':SIGN(val)}</span><span style="font-size:9px">${s?.n?s.n+'/23台':''}</span></div>`;
+  const d=m+'-'+String(day).padStart(2,'0'),s=by.get(d),val=s?.n?s.sum:null,status=pekaStoreDayStatus(s,todayJST());
+  const isEvent=isEventDate(d),part=s?.n&&(!status.included||s.closedN<s.n||s.n<18);
+  const tag=s?.n?(status.label==='閉店推定含む'?'推定':status.label==='暫定・対象外'?'対象外':status.label==='当日LIVE'?'LIVE':status.label):'';
+  html+=`<div class="v18-day ${s?.n?(val>0?'v18-pos':val<0?'v18-neg':''):'v18-missing'} ${part?'v18-part':''} ${isEvent?'v18-event':''}" title="${escapeText(d)} ${val===null?'未取得':SIGN(val)+'枚'} ${s?.n||0}/23台 ｜ ${status.reason}"><span class="v18-daynum">${day}${isEvent?'★':''}</span><span class="v18-daydiff">${val===null?'未':SIGN(val)}</span><span style="font-size:9px">${s?.n?s.n+'/23台':''}</span>${tag?'<span style="font-size:9px">'+tag+'</span>':''}</div>`;
  }
  EL('v18Calendar').innerHTML=html;
- EL('v18CalNote').textContent='★ は設定済みの特定日。破線は18台未満の部分収集。未取得は「未」と表示して0枚扱いしません。赤・緑は収集対象台の客側推定差枚で、店舗の会計上の利益ではありません。';
- EL('v18CalNext').disabled=m>=monthString(today);
+ EL('v18CalNote').textContent='★ は設定済みの特定日。破線は暫定・時刻推定・LIVE・対象外の日。時刻推定は正式な閉店値ではありません。未取得は0枚扱いしません。赤・緑は収集対象台の客側推定差枚で、店舗の会計上の利益ではありません。';
+ EL('v18CalNext').disabled=m>=monthString(todayJST());
 }
 function cycleMonths(rows,eventDay){const months=[...new Set(rows.map(r=>monthString(r.date)))].sort();return months.filter(m=>{
  const d=m+'-'+String(eventDay).padStart(2,'0');return d<=today&&new Date(d+'T00:00:00Z').getUTCDate()===eventDay;
@@ -2032,13 +2076,13 @@ refresh();document.title='PEKALOG LAB v0.26｜多角的総合評価';const ver=d
 #pMiniPanel .pmrow{display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0}#pMiniPanel button{border:1px solid #43506a;background:#263448;color:#fff;font-weight:700;border-radius:10px;padding:10px 8px;font-size:12px;cursor:pointer}#pMiniPanel button.pmactive,#pMiniPanel button.pmprimary{background:#7de3ff;color:#08262b;border-color:#7de3ff}#pMiniPanel button.pmselected{background:#246c63;border-color:#7de3ff}#pMiniPanel .pmrow>.pmgrow{flex:1}#pMiniPanel .pmcard{border:1px solid #303d4e;background:#151d29;border-radius:12px;padding:9px}#pMiniPanel h2{font-size:18px;margin:0}#pMiniPanel small{font-size:11px;color:#b5c6d8}#pMiniPanel .pmstatus{font-size:11px;color:#abc5d9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#pMiniPanel input[type=date]{width:133px;max-width:45%;background:#121c2a;border:1px solid #567;color:white;padding:7px;border-radius:8px;font-size:12px}#pMiniPanel textarea{display:none;margin-top:6px;width:100%;height:66px;background:#0b121b;color:white;border:1px solid #456;border-radius:8px;padding:7px;font-size:12px}#pMiniPanel textarea.pmshow{display:block}#pMiniPanel .pmresults{display:flex;flex-direction:column;flex:1;gap:6px;min-height:0;overflow-y:auto;overflow-x:hidden}#pMiniPanel .pmentry{border:1px solid #36465b;border-radius:11px;padding:10px;background:#192534;display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px}#pMiniPanel .pmentry b{font-size:16px}#pMiniPanel .pmentry strong{font-size:22px;color:#7de3ff}#pMiniPanel .pmfoot button{flex:1;padding:9px 3px}#pMiniPanel .pmnote{font-size:10px;color:#a6b7c6}@media(max-height:700px){#pMiniPanel .pmwrap{gap:4px}#pMiniPanel .pmcard{padding:6px}#pMiniPanel .pmentry{padding:6px}}
 </style>
 <button id="pMiniBtn" type="button">🌅 朝イチ・途中参戦</button><section id="pMiniPanel" role="dialog" aria-modal="true" aria-label="PEKALOG簡単分析"><div class="pmwrap">
-<div class="pmrow"><div><h2>🌺 PEKALOG LAB</h2><small>iPhone 12 mini最適化</small></div><button id="pmClose">✕ LABに戻る</button></div>
+<div class="pmrow"><div><h2>🌺 PEKALOG LAB</h2><small>iPhone 12 mini最適化｜v0.34</small></div><button id="pmClose">✕ LABに戻る</button></div>
 <div class="pmrow"><button id="pmMorning" class="pmgrow pmselected">🌅 朝イチ</button><button id="pmLive" class="pmgrow">☀️ 途中参戦</button></div>
-<div class="pmcard"><div class="pmrow"><small>分析対象日</small><input id="pmDate" type="date"><button class="pmprimary" id="pmAnalyze">再分析</button></div><div class="pmstatus" id="pmDescription" style="margin-top:5px">前日までの閉店データ</div></div>
+<div class="pmcard"><div class="pmrow"><small>分析対象日</small><input id="pmDate" type="date"><button class="pmprimary" id="pmAnalyze">再分析</button></div><div class="pmstatus" id="pmDescription" style="margin-top:5px">前日までの閉店・時刻推定データ</div></div>
 <div class="pmcard"><div class="pmrow"><b style="font-size:12px">📥 データ取込</b><button id="pmToggle">JSON貼付</button><button id="pmData">取込タブへ</button></div><textarea id="pmPaste" placeholder="PEKALOG収集JSONを貼り付け"></textarea><button id="pmImport" style="display:none;width:100%;margin-top:5px" class="pmprimary">JSONを保存して再分析</button><div id="pmStatus" class="pmstatus" style="margin-top:5px">LABの既存履歴をそのまま利用します</div></div>
 <div class="pmrow"><b style="font-size:13px">🏅 おすすめ TOP 3</b><small>暫定相対スコア</small></div>
 <div id="pmResults" class="pmresults"><div class="pmentry">再分析で表示します</div></div>
-<div class="pmstatus" id="pmWarning">分析データを確認中…</div>
+<div class="pmstatus" id="pmWarning" style="white-space:normal;overflow:visible;line-height:1.4">分析データを確認中…</div>
 <div class="pmrow pmfoot"><button class="pmprimary" id="pmSave">📌 予想を保存</button><button id="pmExport">⬇ 予想履歴</button><button id="pmDetails">📊 詳細</button></div>
 <div class="pmnote">予想は当時の根拠とともに別保存。推定差枚や相対スコアは勝率・利益を保証しません。</div>
 </div></section>
@@ -2051,14 +2095,14 @@ const num=x=>x==null||x===''||!Number.isFinite(Number(x))?0:Number(x);
 const has=x=>x!==null&&x!==undefined&&x!==''&&Number.isFinite(Number(x));
 const lim=(n,l,h)=>Math.min(h,Math.max(l,n));
 const days=(a,b)=>Math.round((Date.parse(a+'T00:00:00Z')-Date.parse(b+'T00:00:00Z'))/86400000);
-const closed=r=>r.isFinal===true||r.snapshotType==='historical-final';
+const closed=r=>pekaIsAnalysisClose(r);
 const nowJapan=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 get('pmDate').value=nowJapan();
 function enter(show){get('pMiniPanel').classList.toggle('active',show);get('pMiniBtn').style.display=show?'none':'';document.body.style.overflow=show?'hidden':'';if(show)analyze();}
 get('pMiniBtn').onclick=()=>enter(true);get('pmClose').onclick=()=>enter(false);
 get('pmData').onclick=()=>{enter(false);document.querySelector('#nav [data-view="data"]')?.click()};
 get('pmDetails').onclick=()=>{enter(false);document.querySelector('#nav [data-view="dash"]')?.click()};
-function select(next){mode=next;get('pmMorning').classList.toggle('pmselected',next==='morning');get('pmLive').classList.toggle('pmselected',next==='live');get('pmDescription').textContent=next==='morning'?'前日までの閉店データ':'当日のLIVEデータ＋過去履歴';analyze()}
+function select(next){mode=next;get('pmMorning').classList.toggle('pmselected',next==='morning');get('pmLive').classList.toggle('pmselected',next==='live');get('pmDescription').textContent=next==='morning'?'前日までの閉店・時刻推定データ':'当日のLIVEデータ＋過去履歴';analyze()}
 get('pmMorning').onclick=()=>select('morning');get('pmLive').onclick=()=>select('live');get('pmAnalyze').onclick=analyze;get('pmDate').onchange=analyze;
 get('pmToggle').onclick=()=>{const open=get('pmPaste').classList.toggle('pmshow');get('pmImport').style.display=open?'block':'none';};
 get('pmImport').onclick=async()=>{
@@ -2066,25 +2110,26 @@ get('pmImport').onclick=async()=>{
  catch(e){get('pmStatus').textContent='⚠️ '+e.message}
 };
 function analyze(){
- const target=get('pmDate').value||nowJapan();let raw=[];try{raw=Array.isArray(lab.snapshots)?lab.snapshots:[]}catch(e){}
- const latest=new Map();for(const r of raw){const id=String(r.machine||'').replace(/\D/g,'');if(!T.includes(id)||!r.date||r.demo||r.isDemo)continue;const key=r.date+'|'+id,old=latest.get(key);if(!old||(closed(r)&&!closed(old))||(closed(r)===closed(old)&&num(r.ts)>=num(old.ts)))latest.set(key,r)}
- const all=[...latest.values()],history=all.filter(r=>closed(r)&&days(target,r.date)>=1&&days(target,r.date)<=14),live=all.filter(r=>r.date===target&&!closed(r));
+ const target=get('pmDate').value||nowJapan();
+ const all=pekaStoreRows(),history=all.filter(r=>closed(r)&&days(target,r.date)>=1&&days(target,r.date)<=14&&has(r.diff)),live=all.filter(r=>r.date===target&&!closed(r));
+ const confirmed=history.filter(r=>pekaFinalRank(r)===2),estimated=history.filter(r=>pekaFinalRank(r)!==2);
+ const lastDay=addDaysISO(target,-1),lastCount=history.filter(r=>r.date===lastDay).length;
  rankings=T.map(id=>{
   const prior=history.filter(r=>String(r.machine).replace(/\D/g,'')===id),today=live.find(r=>String(r.machine).replace(/\D/g,'')===id);
   if(mode==='morning'&&prior.length<3||mode==='live'&&!today)return null;
   const valid=prior.filter(r=>has(r.diff)),rate=valid.length?valid.filter(r=>Number(r.diff)>0).length/valid.length:0,avg=valid.length?valid.reduce((a,r)=>a+Number(r.diff),0)/valid.length:0;
-  let score=50+lim((rate-0.4)*42,-13,13)+lim(avg/200,-12,12),reason='閉店'+prior.length+'日 / プラス率'+Math.round(rate*100)+'%';
+  let score=50+lim((rate-0.4)*42,-13,13)+lim(avg/200,-12,12),confirmedDays=prior.filter(r=>pekaFinalRank(r)===2).length,estimatedDays=prior.length-confirmedDays,reason='分析 '+prior.length+'/14日（閉店'+confirmedDays+'・推定'+estimatedDays+'） / プラス率'+Math.round(rate*100)+'%';
   if(mode==='live'){
    const g=num(today.totalG),b=num(today.big),r=num(today.reg),delta=has(today.diff)?Number(today.diff):null;
    const combined=g?(b+r)/g:0,regRate=g?r/g:0;
    score=50+(score-50)*.25+lim((combined-1/145)*3400,-22,22)+lim((regRate-1/300)*2100,-12,12)+(delta==null?0:lim(delta/150,-13,13))-(g<800?13:0);
    reason=g+'G / BB'+b+' RB'+r+' / 推定差枚'+(delta==null?'不明':(delta>0?'+':'')+Math.round(delta));
   }
-  return {machine:id,score:Math.round(lim(score,0,100)),reason,historyDays:prior.length,liveTimestamp:today?.ts||null,sourceType:today?.snapshotType||null};
+  return {machine:id,score:Math.round(lim(score,0,100)),reason,historyDays:prior.length,confirmedDays,estimatedDays,liveTimestamp:today?.ts||null,sourceType:today?.snapshotType||null};
  }).filter(Boolean).sort((a,b)=>b.score-a.score).slice(0,3);
- analysis={mode,target,analyzedAt:new Date().toISOString(),historyLatest:history.map(r=>r.date).sort().at(-1)||null,liveLatest:live.map(r=>r.ts).filter(has).sort((a,b)=>b-a)[0]||null,liveCount:live.length,rankings:rankings.map(x=>({...x})),algorithm:'compact-heuristic-v1'};
+ analysis={mode,target,analyzedAt:new Date().toISOString(),historyLatest:history.map(r=>r.date).sort().at(-1)||null,confirmedLatest:confirmed.map(r=>r.date).sort().at(-1)||null,estimatedCount:estimated.length,lastDay,lastCount,liveLatest:live.map(r=>r.ts).filter(has).sort((a,b)=>b-a)[0]||null,liveCount:live.length,rankings:rankings.map(x=>({...x})),algorithm:'compact-heuristic-v2-clock-analysis'};
  get('pmResults').innerHTML=rankings.length?rankings.map((r,i)=>'<div class="pmentry"><div><b>'+(i+1)+'位 '+r.machine+'番</b><small style="display:block">'+r.reason+'</small></div><strong>'+r.score+'</strong></div>').join(''):'<div class="pmentry">分析データが不足しています。収集JSONを取り込んでください。</div>';
- get('pmWarning').textContent=mode==='morning'?'閉店データ最新：'+(analysis.historyLatest||'なし')+' ／ 3日以上の履歴が必要':'当日LIVE '+live.length+'/23台・最終 '+(analysis.liveLatest?new Date(analysis.liveLatest).toLocaleString('ja-JP'):'未取得');
+ get('pmWarning').textContent=mode==='morning'?'分析最新：'+(analysis.historyLatest||'なし')+' ／ 正式閉店：'+(analysis.confirmedLatest||'なし')+' ／ 前日 '+lastCount+'/23台'+(lastCount<23?'（未取得・未確定あり）':''):'当日LIVE '+live.length+'/23台・最終 '+(analysis.liveLatest?new Date(analysis.liveLatest).toLocaleString('ja-JP'):'未取得');
  get('pmSave').disabled=!rankings.length;
 }
 get('pmSave').onclick=()=>{if(!analysis||!rankings.length)return;try{const old=JSON.parse(localStorage.getItem(PKEY)||'[]');old.push(analysis);localStorage.setItem(PKEY,JSON.stringify(old));get('pmStatus').textContent='📌 予想記録を保存（計'+old.length+'件）'}catch(e){get('pmStatus').textContent='⚠️ 保存できませんでした。端末容量を確認してください'}};
@@ -2436,7 +2481,7 @@ button.addEventListener('click',()=>{
  button.classList.add('active');section.classList.add('active');render();
 });
 $('v32Recheck').addEventListener('click',render);
-function showVersion(){document.title='PEKALOG LAB v0.32｜朝イチ予想精度の答え合わせ';const v=document.querySelector('header .ver');if(v)v.textContent='v0.32｜朝イチ予想精度検証'}
+function showVersion(){document.title='PEKALOG LAB v0.34｜閉店時刻・朝イチ集計修正';const v=document.querySelector('header .ver');if(v)v.textContent='v0.34｜閉店時刻・朝イチ集計修正'}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',showVersion,{once:true});else showVersion();
 })();
 </script>
