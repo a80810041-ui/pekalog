@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b0d10">
-<title>PEKALOG LAB v0.34｜閉店時刻・朝イチ集計修正</title>
+<title>PEKALOG LAB v0.35｜機種別スコア</title>
 <style>
 :root{
  --bg:#0b0d10;--panel:#151922;--panel2:#0f1319;--line:#2a313d;--text:#f7f8fb;--muted:#96a0af;
@@ -2074,13 +2074,22 @@ refresh();document.title='PEKALOG LAB v0.26｜多角的総合評価';const ver=d
 #pMiniPanel{display:none;position:fixed;inset:0;z-index:9991;background:#0b0d10;color:#f1f8ff;font-family:-apple-system,BlinkMacSystemFont,'Noto Sans JP',sans-serif}
 #pMiniPanel.active{display:block}#pMiniPanel *{box-sizing:border-box}#pMiniPanel .pmwrap{height:100dvh;margin:auto;max-width:480px;display:flex;flex-direction:column;gap:7px;padding:calc(8px + env(safe-area-inset-top)) 11px calc(8px + env(safe-area-inset-bottom));overflow:hidden}
 #pMiniPanel .pmrow{display:flex;align-items:center;justify-content:space-between;gap:7px;min-width:0}#pMiniPanel button{border:1px solid #43506a;background:#263448;color:#fff;font-weight:700;border-radius:10px;padding:10px 8px;font-size:12px;cursor:pointer}#pMiniPanel button.pmactive,#pMiniPanel button.pmprimary{background:#7de3ff;color:#08262b;border-color:#7de3ff}#pMiniPanel button.pmselected{background:#246c63;border-color:#7de3ff}#pMiniPanel .pmrow>.pmgrow{flex:1}#pMiniPanel .pmcard{border:1px solid #303d4e;background:#151d29;border-radius:12px;padding:9px}#pMiniPanel h2{font-size:18px;margin:0}#pMiniPanel small{font-size:11px;color:#b5c6d8}#pMiniPanel .pmstatus{font-size:11px;color:#abc5d9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#pMiniPanel input[type=date]{width:133px;max-width:45%;background:#121c2a;border:1px solid #567;color:white;padding:7px;border-radius:8px;font-size:12px}#pMiniPanel textarea{display:none;margin-top:6px;width:100%;height:66px;background:#0b121b;color:white;border:1px solid #456;border-radius:8px;padding:7px;font-size:12px}#pMiniPanel textarea.pmshow{display:block}#pMiniPanel .pmresults{display:flex;flex-direction:column;flex:1;gap:6px;min-height:0;overflow-y:auto;overflow-x:hidden}#pMiniPanel .pmentry{border:1px solid #36465b;border-radius:11px;padding:10px;background:#192534;display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px}#pMiniPanel .pmentry b{font-size:16px}#pMiniPanel .pmentry strong{font-size:22px;color:#7de3ff}#pMiniPanel .pmfoot button{flex:1;padding:9px 3px}#pMiniPanel .pmnote{font-size:10px;color:#a6b7c6}@media(max-height:700px){#pMiniPanel .pmwrap{gap:4px}#pMiniPanel .pmcard{padding:6px}#pMiniPanel .pmentry{padding:6px}}
+#pMiniPanel .pmresults>*{flex-shrink:0}
+#pMiniPanel .pmgroup{border:1px solid #36465b;border-radius:11px;background:#192534;overflow:hidden}
+#pMiniPanel .pmgroup summary{padding:9px 10px;cursor:pointer;list-style:none}
+#pMiniPanel .pmgroup summary::-webkit-details-marker{display:none}
+#pMiniPanel .pmgroup summary::after{content:"＋ 内訳";display:block;font-size:10px;color:#abc5d9;margin-top:4px}
+#pMiniPanel .pmgroup[open] summary::after{content:"− 閉じる"}
+#pMiniPanel .pmgroup .pmentry{border:0;border-top:1px solid #36465b;border-radius:0;padding:7px 10px}
+#pMiniPanel .pmgroup .pmentry strong{font-size:18px}
 </style>
 <button id="pMiniBtn" type="button">🌅 朝イチ・途中参戦</button><section id="pMiniPanel" role="dialog" aria-modal="true" aria-label="PEKALOG簡単分析"><div class="pmwrap">
-<div class="pmrow"><div><h2>🌺 PEKALOG LAB</h2><small>iPhone 12 mini最適化｜v0.34</small></div><button id="pmClose">✕ LABに戻る</button></div>
+<div class="pmrow"><div><h2>🌺 PEKALOG LAB</h2><small>iPhone 12 mini最適化｜v0.35</small></div><button id="pmClose">✕ LABに戻る</button></div>
 <div class="pmrow"><button id="pmMorning" class="pmgrow pmselected">🌅 朝イチ</button><button id="pmLive" class="pmgrow">☀️ 途中参戦</button></div>
 <div class="pmcard"><div class="pmrow"><small>分析対象日</small><input id="pmDate" type="date"><button class="pmprimary" id="pmAnalyze">再分析</button></div><div class="pmstatus" id="pmDescription" style="margin-top:5px">前日までの閉店・時刻推定データ</div></div>
 <div class="pmcard"><div class="pmrow"><b style="font-size:12px">📥 データ取込</b><button id="pmToggle">JSON貼付</button><button id="pmData">取込タブへ</button></div><textarea id="pmPaste" placeholder="PEKALOG収集JSONを貼り付け"></textarea><button id="pmImport" style="display:none;width:100%;margin-top:5px" class="pmprimary">JSONを保存して再分析</button><div id="pmStatus" class="pmstatus" style="margin-top:5px">LABの既存履歴をそのまま利用します</div></div>
-<div class="pmrow"><b style="font-size:13px">🏅 おすすめ TOP 3</b><small>暫定相対スコア</small></div>
+<div class="pmrow"><button type="button" id="pmAllRank" class="pmgrow pmselected" aria-pressed="true">🏅 全体 TOP 3</button><button type="button" id="pmModelRank" class="pmgrow" aria-pressed="false">🎰 機種別スコア</button></div>
+<div class="pmrow"><small id="pmRankHint">暫定相対スコア（100点満点）</small></div>
 <div id="pmResults" class="pmresults"><div class="pmentry">再分析で表示します</div></div>
 <div class="pmstatus" id="pmWarning" style="white-space:normal;overflow:visible;line-height:1.4">分析データを確認中…</div>
 <div class="pmrow pmfoot"><button class="pmprimary" id="pmSave">📌 予想を保存</button><button id="pmExport">⬇ 予想履歴</button><button id="pmDetails">📊 詳細</button></div>
@@ -2090,7 +2099,7 @@ refresh();document.title='PEKALOG LAB v0.26｜多角的総合評価';const ver=d
 (function(){
 'use strict';if(window.__pekaMiniIntegrated)return;window.__pekaMiniIntegrated=true;
 const get=id=>document.getElementById(id),PKEY='pekalog_mode_predictions_v2',T=['651','652','653','655','656','657','658','660','661','662','663','707','708','710','711','712','713','715','716','717','718','720','687'];
-let mode='morning',rankings=[],analysis=null;
+let mode='morning',rankView='all',rankings=[],modelRankings=[],analysis=null;
 const num=x=>x==null||x===''||!Number.isFinite(Number(x))?0:Number(x);
 const has=x=>x!==null&&x!==undefined&&x!==''&&Number.isFinite(Number(x));
 const lim=(n,l,h)=>Math.min(h,Math.max(l,n));
@@ -2109,12 +2118,36 @@ get('pmImport').onclick=async()=>{
  try{const s=get('pmPaste').value.trim();if(!s)throw Error('収集JSONを入力してください');const j=JSON.parse(s);if(typeof importCollectorObject!=='function')throw Error('LABの取込関数が見つかりません');get('pmStatus').textContent='取込中…';const out=await importCollectorObject(j,'mini-mode');get('pmStatus').textContent='✅ 取込完了：'+(out?.count??'データ')+'件';get('pmPaste').value='';get('pmPaste').classList.remove('pmshow');get('pmImport').style.display='none';analyze()}
  catch(e){get('pmStatus').textContent='⚠️ '+e.message}
 };
+const MODEL_LABELS={my6:'マイジャグVI',my5:'マイジャグV',gogo3:'ゴージャグ3',neoim:'ネオアイム',happy3:'ハッピーV III',ultra:'ウルトラミラクル',hana:'ニューキングハナハナV'};
+const modelInfo=(row,id,target)=>{
+ const name=String(row?.modelName||'').normalize('NFKC').trim();
+ const model=row?.model;
+ if(MODEL_LABELS[model])return {key:model,label:MODEL_LABELS[model]};
+ if(name.includes('ハナハナ'))return {key:'hana:'+name,label:name};
+ if(name)return {key:'name:'+name,label:name};
+ const fallback=pekaTransition.currentModel(id,target);
+ if(MODEL_LABELS[fallback])return {key:fallback,label:MODEL_LABELS[fallback]};
+ return {key:'unknown:'+id,label:'機種未確認（'+id+'番）'};
+};
+function rowHtml(r,i){return '<div class="pmentry"><div><b>'+(i+1)+'位 '+r.machine+'番</b><small style="display:block">'+esc(r.reason)+'</small></div><strong>'+r.score+'</strong></div>'}
+function drawRankings(){
+ const modelView=rankView==='model';
+ for(const [id,selected] of [['pmAllRank',!modelView],['pmModelRank',modelView]]){get(id).classList.toggle('pmselected',selected);get(id).setAttribute('aria-pressed',String(selected))}
+ get('pmRankHint').textContent=modelView?'機種内順位｜タップで全候補の点数を見る':'暫定相対スコア（100点満点）';
+ get('pmResults').innerHTML=rankings.length?(modelView?modelRankings.map(g=>{
+  const first=g.candidates[0];
+  return '<details class="pmgroup"><summary><div class="pmrow"><b>'+esc(g.label)+'</b><small>'+g.candidates.length+'台対象</small></div><div class="pmrow" style="margin-top:5px"><span>1位 <b>'+first.machine+'番</b></span><strong style="color:#7de3ff;font-size:22px">'+first.score+'点</strong></div></summary>'+g.candidates.map(rowHtml).join('')+'</details>';
+ }).join(''):rankings.map(rowHtml).join('')):'<div class="pmentry">分析データが不足しています。収集JSONを取り込んでください。</div>';
+ get('pmResults').scrollTop=0;
+}
+get('pmAllRank').onclick=()=>{rankView='all';drawRankings()};
+get('pmModelRank').onclick=()=>{rankView='model';drawRankings()};
 function analyze(){
  const target=get('pmDate').value||nowJapan();
  const all=pekaStoreRows(),history=all.filter(r=>closed(r)&&days(target,r.date)>=1&&days(target,r.date)<=14&&has(r.diff)),live=all.filter(r=>r.date===target&&!closed(r));
  const confirmed=history.filter(r=>pekaFinalRank(r)===2),estimated=history.filter(r=>pekaFinalRank(r)!==2);
  const lastDay=addDaysISO(target,-1),lastCount=history.filter(r=>r.date===lastDay).length;
- rankings=T.map(id=>{
+ const scored=T.map(id=>{
   const prior=history.filter(r=>String(r.machine).replace(/\D/g,'')===id),today=live.find(r=>String(r.machine).replace(/\D/g,'')===id);
   if(mode==='morning'&&prior.length<3||mode==='live'&&!today)return null;
   const valid=prior.filter(r=>has(r.diff)),rate=valid.length?valid.filter(r=>Number(r.diff)>0).length/valid.length:0,avg=valid.length?valid.reduce((a,r)=>a+Number(r.diff),0)/valid.length:0;
@@ -2125,10 +2158,15 @@ function analyze(){
    score=50+(score-50)*.25+lim((combined-1/145)*3400,-22,22)+lim((regRate-1/300)*2100,-12,12)+(delta==null?0:lim(delta/150,-13,13))-(g<800?13:0);
    reason=g+'G / BB'+b+' RB'+r+' / 推定差枚'+(delta==null?'不明':(delta>0?'+':'')+Math.round(delta));
   }
-  return {machine:id,score:Math.round(lim(score,0,100)),reason,historyDays:prior.length,confirmedDays,estimatedDays,liveTimestamp:today?.ts||null,sourceType:today?.snapshotType||null};
- }).filter(Boolean).sort((a,b)=>b.score-a.score).slice(0,3);
- analysis={mode,target,analyzedAt:new Date().toISOString(),historyLatest:history.map(r=>r.date).sort().at(-1)||null,confirmedLatest:confirmed.map(r=>r.date).sort().at(-1)||null,estimatedCount:estimated.length,lastDay,lastCount,liveLatest:live.map(r=>r.ts).filter(has).sort((a,b)=>b-a)[0]||null,liveCount:live.length,rankings:rankings.map(x=>({...x})),algorithm:'compact-heuristic-v2-clock-analysis'};
- get('pmResults').innerHTML=rankings.length?rankings.map((r,i)=>'<div class="pmentry"><div><b>'+(i+1)+'位 '+r.machine+'番</b><small style="display:block">'+r.reason+'</small></div><strong>'+r.score+'</strong></div>').join(''):'<div class="pmentry">分析データが不足しています。収集JSONを取り込んでください。</div>';
+  const modelRow=mode==='live'?today:prior.slice().sort((a,b)=>b.date.localeCompare(a.date))[0],model=modelInfo(modelRow,id,target);
+  return {machine:id,score:Math.round(lim(score,0,100)),reason,historyDays:prior.length,confirmedDays,estimatedDays,liveTimestamp:today?.ts||null,sourceType:today?.snapshotType||null,modelKey:model.key,modelLabel:model.label};
+ }).filter(Boolean).sort((a,b)=>b.score-a.score);
+ rankings=scored.slice(0,3);
+ const groups=new Map();
+ for(const r of scored){if(!groups.has(r.modelKey))groups.set(r.modelKey,{key:r.modelKey,label:r.modelLabel,candidates:[]});groups.get(r.modelKey).candidates.push(r)}
+ modelRankings=[...groups.values()];
+ analysis={mode,target,analyzedAt:new Date().toISOString(),historyLatest:history.map(r=>r.date).sort().at(-1)||null,confirmedLatest:confirmed.map(r=>r.date).sort().at(-1)||null,estimatedCount:estimated.length,lastDay,lastCount,liveLatest:live.map(r=>r.ts).filter(has).sort((a,b)=>b-a)[0]||null,liveCount:live.length,rankings:rankings.map(x=>({...x})),modelRankings:modelRankings.map(g=>({key:g.key,label:g.label,candidates:g.candidates.map(x=>({...x}))})),algorithm:'compact-heuristic-v2-clock-analysis'};
+ drawRankings();
  get('pmWarning').textContent=mode==='morning'?'分析最新：'+(analysis.historyLatest||'なし')+' ／ 正式閉店：'+(analysis.confirmedLatest||'なし')+' ／ 前日 '+lastCount+'/23台'+(lastCount<23?'（未取得・未確定あり）':''):'当日LIVE '+live.length+'/23台・最終 '+(analysis.liveLatest?new Date(analysis.liveLatest).toLocaleString('ja-JP'):'未取得');
  get('pmSave').disabled=!rankings.length;
 }
@@ -2481,7 +2519,7 @@ button.addEventListener('click',()=>{
  button.classList.add('active');section.classList.add('active');render();
 });
 $('v32Recheck').addEventListener('click',render);
-function showVersion(){document.title='PEKALOG LAB v0.34｜閉店時刻・朝イチ集計修正';const v=document.querySelector('header .ver');if(v)v.textContent='v0.34｜閉店時刻・朝イチ集計修正'}
+function showVersion(){document.title='PEKALOG LAB v0.35｜機種別スコア';const v=document.querySelector('header .ver');if(v)v.textContent='v0.35｜機種別スコア'}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',showVersion,{once:true});else showVersion();
 })();
 </script>
