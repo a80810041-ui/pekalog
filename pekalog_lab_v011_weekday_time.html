@@ -317,8 +317,8 @@ function liveRowHtml(s){const diff=Number.isFinite(Number(s.diff))?`<b class="${
 async function liveTest(){if(liveBusy)return;liveBusy=true;const date=$('liveDate').value||todayJST();$('liveStatus').innerHTML='0711番へ接続中…';$('liveRows').innerHTML='';try{const s=await turkeyOne('711',date,{full:true,captureRaw:true});await saveLiveSnapshot(s);$('liveStatus').innerHTML=`✅ <strong>接続成功</strong>。${esc(s.machine)}番 ${esc(MODELS[s.model]||s.modelName||s.model)} / BB${fmt(s.big)} RB${fmt(s.reg)} / ${fmt(s.totalG)}G。<br>${Number.isFinite(Number(s.diff))?`差枚も取得できた：<strong>${signed(Math.round(s.diff))}枚</strong>`:`基本データ・履歴は取得。グラフJSONは取れたが、差枚の点列はまだ自動判読できていない（${esc(s.graphMode)}）。`}<br><span class="tiny">取得時刻：${new Date(s.ts).toLocaleString('ja-JP')}</span>`;$('liveRows').innerHTML=liveRowHtml(s)}catch(e){$('liveStatus').innerHTML=`❌ <strong>接続できなかった</strong>：${esc(e.message)}<br><span class="tiny">GitHub Pages→P's CUBEの直接通信がCORS/セッション等で拒否された可能性がある。この場合は回避せず、次段階の収集係方式に切り替える。</span>`}finally{liveBusy=false;renderAll()}}
 async function liveScan(){if(liveBusy)return;const machines=liveMachineList();if(!machines.length)return alert('対象台を入れてね');liveBusy=true;const date=$('liveDate').value||todayJST(),ok=[],ng=[];$('liveRows').innerHTML='';for(let i=0;i<machines.length;i++){const m=machines[i];$('liveStatus').innerHTML=`📡 ${i+1}/${machines.length}台 取得中… <strong>${m}番</strong>`;try{const s=await turkeyOne(m,date,{full:true});await saveLiveSnapshot(s);ok.push(s);$('liveRows').insertAdjacentHTML('beforeend',liveRowHtml(s))}catch(e){ng.push({m,e:e.message});$('liveRows').insertAdjacentHTML('beforeend',`<div class="row"><b>${esc(m)}番</b> <span class="pill bad">取得失敗</span><div class="tiny">${esc(e.message)}</div></div>`)}await new Promise(r=>setTimeout(r,180))}liveBusy=false;$('liveStatus').innerHTML=`✅ 取得完了：<strong>${ok.length}/${machines.length}台</strong>${ng.length?` ／ 失敗 ${ng.length}台`:''}。<br>${ok.some(s=>Number.isFinite(Number(s.diff)))?'差枚まで読めた台は1000/2000枚分析へ自動反映。':'BB/REG/合算は保存済み。差枚はグラフ解析が通った時点から自動反映する。'}`;renderAll()}
 function saveLiveDebug(){if(!lastLiveDebug)return alert('先に0711の接続テストをしてね');const blob=new Blob([JSON.stringify(lastLiveDebug,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`pekalog_0711_debug_${lastLiveDebug.date||'today'}.json`;a.click();URL.revokeObjectURL(a.href)}
-function setupLiveAuto(){if(liveTimer){clearInterval(liveTimer);liveTimer=null}const mins=Number($('liveAuto')?.value||0);cfg.liveAuto=mins||'off';persist();if(mins>0)liveTimer=setInterval(()=>{if(!liveBusy)liveScan()},mins*60*1000)}
-function initLiveUI(){if(!$('liveDate'))return;$('liveDate').value=todayJST();$('liveAuto').value=String(cfg.liveAuto||'off');if(cfg.liveMachines?.length)$('liveMachines').value=cfg.liveMachines.join(',');$('liveTestBtn').onclick=liveTest;$('liveScanBtn').onclick=liveScan;$('liveDebugBtn').onclick=saveLiveDebug;$('liveAuto').onchange=setupLiveAuto;$('liveMachines').onchange=()=>{cfg.liveMachines=liveMachineList();persist()};setupLiveAuto()}
+function setupLiveAuto(save=true){if(liveTimer){clearInterval(liveTimer);liveTimer=null}const mins=Number($('liveAuto')?.value||0);cfg.liveAuto=mins||'off';if(save)persist();if(mins>0)liveTimer=setInterval(()=>{if(!liveBusy)liveScan()},mins*60*1000)}
+function initLiveUI(){if(!$('liveDate'))return;$('liveDate').value=todayJST();$('liveAuto').value=String(cfg.liveAuto||'off');if(cfg.liveMachines?.length)$('liveMachines').value=cfg.liveMachines.join(',');$('liveTestBtn').onclick=liveTest;$('liveScanBtn').onclick=liveScan;$('liveDebugBtn').onclick=saveLiveDebug;$('liveAuto').onchange=()=>setupLiveAuto();$('liveMachines').onchange=()=>{cfg.liveMachines=liveMachineList();persist()};setupLiveAuto(false)}
 const $=id=>document.getElementById(id); const esc=s=>String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 let lab=loadLab(), hypotheses=JSON.parse(localStorage.getItem(HYP_KEY)||'[]'), cfg=loadCfg();
 function loadCfg(){try{return {...{eventDay:22,extraEvents:[]},...JSON.parse(localStorage.getItem(CFG_KEY)||'{}')}}catch(e){return {eventDay:22,extraEvents:[]}}}
@@ -359,6 +359,13 @@ async function initializeLabStore(){
   labStoreDB=await openLabStore();
   const saved=await readLabStore();
   const oldRows=Array.isArray(lab.snapshots)?lab.snapshots:[];
+  if(saved&&Array.isArray(saved.snapshots)&&oldRows.length===0){
+   // Already durable: startup is read-only, no clone/write/read-back of the full history.
+   lab=saved;
+   labStoreReady=true;
+   renderAll();
+   return;
+  }
   if(saved&&Array.isArray(saved.snapshots)){
    const merged=new Map(saved.snapshots.map(x=>[storeRowKey(x),x]));
    for(const x of oldRows)if(!merged.has(storeRowKey(x)))merged.set(storeRowKey(x),x);
@@ -412,7 +419,7 @@ function pekaAutoCloseEvidence(r){
  const sourceMs=Date.parse(sourceDay+'T'+m[4]+':'+m[5]+':00+09:00');
  const collectedMs=Number(r.ts);
  if(!Number.isFinite(sourceMs)||!Number.isFinite(collectedMs)||collectedMs<sourceMs-60000||collectedMs>sourceMs+48*3600000)return null;
- const jstCaptureDate=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(collectedMs));
+ const jstCaptureDate=new Date(collectedMs+9*3600000).toISOString().slice(0,10);
  if(jstCaptureDate<r.date)return null;
  return {sourceUpdated:r.updated,collectedAt:new Date(collectedMs).toISOString(),kind:jstCaptureDate>r.date?'翌日以降の取得':'閉店時間帯の取得'};
 }
@@ -442,11 +449,18 @@ function pekaClockCloseEvidence(r){
 function pekaIsAnalysisClose(r){return pekaIsFinal(r)||!!pekaClockCloseEvidence(r)}
 function pekaAnalysisRank(r){const rank=pekaFinalRank(r);return rank|| (pekaClockCloseEvidence(r)?0.5:0)}
 function pekaCloseLabel(r){return pekaFinalRank(r)===2?'閉店':pekaIsAnalysisClose(r)?'閉店推定':'LIVE/暫定'}
-function pekaCanonicalRows(){const map=new Map();for(const s of lab.snapshots||[]){
+let pekaRenderMemo=null;
+function pekaCanonicalRows(){
+ if(pekaRenderMemo?.rows&&pekaRenderMemo.source===lab.snapshots)return pekaRenderMemo.rows.slice();
+ const map=new Map();for(const s of lab.snapshots||[]){
  if(!s||!pekaValidDate(s.date)||!PEKA_TARGET_MACHINES.has(pekaMachine(s.machine))||s.demo||s.isDemo)continue;
- const k=s.date+'|'+pekaMachine(s.machine),old=map.get(k);
- if(!old||pekaAnalysisRank(s)>pekaAnalysisRank(old)||(pekaAnalysisRank(s)===pekaAnalysisRank(old)&&Number(s.ts||0)>Number(old.ts||0)))map.set(k,s);
- }return [...map.values()].map(pekaEffectiveRow).sort((a,b)=>(a.date+pekaMachine(a.machine)).localeCompare(b.date+pekaMachine(b.machine)))}
+ const k=s.date+'|'+pekaMachine(s.machine),old=map.get(k),rank=pekaAnalysisRank(s);
+ if(!old||rank>old.rank||(rank===old.rank&&Number(s.ts||0)>Number(old.row.ts||0)))map.set(k,{row:s,rank});
+ }
+ const rows=[...map.values()].map(x=>pekaEffectiveRow(x.row)).sort((a,b)=>(a.date+pekaMachine(a.machine)).localeCompare(b.date+pekaMachine(b.machine)));
+ if(pekaRenderMemo){pekaRenderMemo.source=lab.snapshots;pekaRenderMemo.rows=rows}
+ return rows.slice();
+}
 function finalRows(){return pekaCanonicalRows().map(transitionNormalizeRow)}
 /* v0.33: read-only daily store statistics. Never change a stored final flag. */
 function pekaStoreRows(){return pekaCanonicalRows().map(transitionNormalizeRow)}
@@ -1005,8 +1019,8 @@ async function importCollectorClipboard(){
  }
 }
 
-async function loadRemote(silent=false){try{await labStoreInit;if(!labStoreReady)throw new Error(labStoreProblem||'保存先準備中');const r=await fetch('./daily.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error(r.status);const j=await r.json();await mergeData(j);if(!silent)alert('daily.jsonを読み込んだよ')}catch(e){if(!silent)alert('daily.jsonはまだ接続されてないよ。今はJSON読込かデモで試せる。')}renderAll()}
-async function mergeData(j){if(!labStoreReady)throw new Error('保存先の準備が終わっていません：'+(labStoreProblem||'少し待ってもう一度試してね'));const incoming=Array.isArray(j)?j:(j.snapshots||[]);if(!Array.isArray(incoming))return;const before=lab;const map=new Map((lab.snapshots||[]).map(s=>[(s.date||'')+'|'+(s.machine||'')+'|'+(s.ts||0),s]));for(const raw of incoming){const s={...raw,machine:normMachine(raw.machine)};map.set((s.date||'')+'|'+(s.machine||'')+'|'+(s.ts||0),s);}lab={...lab,snapshots:[...map.values()]};try{await persist()}catch(e){if(lab.snapshots.length===map.size)lab=before;throw e}}
+async function loadRemote(silent=false){try{await labStoreInit;if(!labStoreReady)throw new Error(labStoreProblem||'保存先準備中');const r=await fetch('./daily.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error(r.status);const j=await r.json();const changed=await mergeData(j);if(!silent)alert('daily.jsonを読み込んだよ');if(changed!==false||!silent)renderAll()}catch(e){if(!silent)alert('daily.jsonはまだ接続されてないよ。今はJSON読込かデモで試せる。')}}
+async function mergeData(j){if(!labStoreReady)throw new Error('保存先の準備が終わっていません：'+(labStoreProblem||'少し待ってもう一度試してね'));const incoming=Array.isArray(j)?j:(j.snapshots||[]);if(!Array.isArray(incoming))return;const before=lab,existing=lab.snapshots||[];const map=new Map(existing.map(s=>[(s.date||'')+'|'+(s.machine||'')+'|'+(s.ts||0),s]));let changed=map.size!==existing.length;for(const raw of incoming){const s={...raw,machine:normMachine(raw.machine)},key=(s.date||'')+'|'+(s.machine||'')+'|'+(s.ts||0);if(!map.has(key)||JSON.stringify(map.get(key))!==JSON.stringify(s))changed=true;map.set(key,s);}if(!changed)return false;lab={...lab,snapshots:[...map.values()]};try{await persist()}catch(e){if(lab.snapshots.length===map.size)lab=before;throw e}return true}
 async function demoData(){if(!confirm('分析画面確認用のDEMOデータを追加する？（実データではありません）'))return;const models=['gogo3','gogo3','gogo3','my5','my5','neoim'];const machines=['301','302','303','311','312','321'];const dates=['2026-06-22','2026-07-22','2026-08-22','2026-09-10','2026-09-11'];let arr=[];dates.forEach((d,di)=>machines.forEach((m,i)=>{let g=4200+((di*777+i*433)%3500),big=14+((di*7+i*5)%20),reg=10+((di*5+i*3)%18),diff=((di*911+i*733)%4200)-1500;if(d.endsWith('-22')){g+=1300;big+=7;reg+=6;diff+=700}arr.push({date:d,ts:new Date(d+'T22:35:00+09:00').getTime(),machine:m,model:models[i],totalG:g,big,reg,diff,demo:true})}));
  // one unmistakable 72-peka DEMO record, explicitly demo only
  arr.push({date:'2026-08-22',ts:new Date('2026-08-22T22:36:00+09:00').getTime(),machine:'399-DEMO',model:'gogo3',totalG:8000,big:39,reg:33,diff:2600,demo:true});await mergeData({snapshots:arr});renderAll()}
@@ -1018,7 +1032,7 @@ async function importCSVText(){const text=$('csvPaste').value.trim();if(!text)re
 function saveEventConfig(){const d=Number($('eventDay').value||22);if(d<1||d>31)return alert('特定日は1〜31で入れてね');cfg.eventDay=d;cfg.extraEvents=$('extraEvents').value.split(',').map(x=>x.trim()).filter(Boolean);persist();renderAll();alert('イベント設定を保存したよ 🔥')}
 function renderConfig(){if($('eventDay'))$('eventDay').value=cfg.eventDay||22;if($('extraEvents'))$('extraEvents').value=(cfg.extraEvents||[]).join(',')}
 function renderAll(){renderDash();renderHyp();renderEvent();renderIF();renderData();renderConfig()}
-nav();$('saveHyp').onclick=saveHyp;$('jsonFile').onchange=importFile;$('collectorFile').onchange=importCollectorFile;$('collectorPasteBtn').onclick=importCollectorPaste;$('collectorClipboardBtn').onclick=importCollectorClipboard;$('exportBtn').onclick=exportData;$('reloadRemote').onclick=()=>loadRemote(false);$('demoBtn').onclick=demoData;$('csvImportBtn').onclick=importCSVText;$('saveEventCfg').onclick=saveEventConfig;$('hDate').value=todayJST();initLiveUI();renderAll();loadRemote(true);
+nav();$('saveHyp').onclick=saveHyp;$('jsonFile').onchange=importFile;$('collectorFile').onchange=importCollectorFile;$('collectorPasteBtn').onclick=importCollectorPaste;$('collectorClipboardBtn').onclick=importCollectorClipboard;$('exportBtn').onclick=exportData;$('reloadRemote').onclick=()=>loadRemote(false);$('demoBtn').onclick=demoData;$('csvImportBtn').onclick=importCSVText;$('saveEventCfg').onclick=saveEventConfig;$('hDate').value=todayJST();initLiveUI();setTimeout(()=>loadRemote(true),1200);
 
 // ===== PEKALOG LAB v0.16 : recommendation fix, preserves saved data =====
 (function () {
@@ -1133,8 +1147,7 @@ nav();$('saveHyp').onclick=saveHyp;$('jsonFile').onchange=importFile;$('collecto
     msg += '<div class="tiny">保存データは削除しません。スコアは設定や当選の保証ではありません。</div>';
     statusEl.innerHTML = msg;
   };
-  renderAll();
-  setInterval(renderSeatPicks,60*1000);
+  setInterval(()=>{if(document.visibilityState!=='hidden')renderSeatPicks()},60*1000);
 })();
 // ===== end v0.16 patch =====
 
@@ -1599,7 +1612,7 @@ redrawAll();
  const date=todayJST(),absent=[...E.changed].filter(m=>!finals.some(r=>normMachine(r.machine)===m&&E.isCurrent(r,date)));const old=get('transitionMorningNote');if(old)old.remove();const note=document.createElement('div');note.id='transitionMorningNote';note.className='notice';note.style.marginTop='9px';note.textContent=absent.length?'マイⅥの閉店データ未取得：'+absent.join('・')+'番。旧Ⅴの履歴からⅥの朝イチ候補は作りません。':'朝イチ候補は現機種区間の履歴で判定。履歴モードの切替とは独立です。';get('seatPickStatus').after(note);
  }
  get('tAsOf').value=todayJST();get('tAsOf').max=todayJST();get('tDays').onchange=render;get('tAsOf').onchange=()=>{if(get('tAsOf').value>todayJST())get('tAsOf').value=todayJST();render();};
- const oldRender=renderAll;renderAll=function(){oldRender();render();renderCloseComparison();};nav();render();Promise.resolve(labStoreInit).then(()=>renderAll());
+ const oldRender=renderAll;renderAll=function(){oldRender();render();renderCloseComparison();};nav();render();
  
  function renderCloseComparison(){
   let card=get('postCloseComparison');if(!card){card=document.createElement('div');card.className='card';card.id='postCloseComparison';get('event').appendChild(card)}
@@ -1668,7 +1681,7 @@ const panel=document.createElement('section');panel.id='forecast';panel.classNam
  // Navigation is initialized by existing nav(); allow original event setup to rebind.
  nav();render();
  const oldRender=renderAll;renderAll=function(){oldRender();render()};
- Promise.resolve(labStoreInit).then(()=>render()).catch(()=>render());
+
  document.title='PEKALOG LAB v0.21｜朝イチ予想・答え合わせ';const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.21｜朝イチ予測検証';
 })();
 </script>
@@ -1738,7 +1751,7 @@ const btn=document.createElement('button');btn.className='btn dark';btn.dataset.
 const panel=document.createElement('section');panel.className='view';panel.id='v023';panel.innerHTML=`<div class="card"><h2>🧪 v0.23 並走予想・精度比較</h2><div class="notice">既存v0.21の推奨3台をそのまま比較基準にし、改善候補4方式を同じ日に事前固定。未来データは参照しません。既存LABとv0.21予想は変更しません。</div><div class="grid2" style="margin-top:12px"><div><label>比較予想の対象日（明日）</label><input id="v023Date" type="date"></div><div><label>予想を並走保存</label><button class="btn cyan" id="v023Save" style="width:100%">📌 並走予想を固定する</button></div></div><div id="v023Notice" class="notice" style="margin-top:10px">まず「🎯 朝イチ検証」で明日の予想を保存。その後、このタブで並走予想を固定してね。</div><div class="tiny" style="margin-top:8px">比較方式：14日合算重視／14日RB重視／14日推定差枚重視／40:40:20の順位複合。候補条件＝直近14日で同機種の確定データ3日以上・総計7,000G以上・対象日より前の記録だけ。</div><button id="v023Export" class="btn dark" style="margin-top:10px">📤 並走予想JSONをバックアップ</button></div><div id="v023Count" class="tiny" style="margin:10px 0"></div><div id="v023Totals"></div><div id="v023History"></div>`;
 document.querySelector('.wrap').insertBefore(panel,document.querySelector('.footer'));
 $('v023Date').value=dayOffset(todayJST(),1);$('v023Save').onclick=build;$('v023Export').onclick=exportHistory;
-nav();render();const oldRender=renderAll;renderAll=function(){oldRender();render()};Promise.resolve(labStoreInit).then(()=>render()).catch(()=>render());
+nav();render();const oldRender=renderAll;renderAll=function(){oldRender();render()};
 document.title='PEKALOG LAB v0.23｜朝イチ並走検証';const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.23｜朝イチ並走検証';
 })();
 </script>
@@ -1801,7 +1814,7 @@ function render(){if(!report)return;
 function renderDay(){if(!report)return;const d=report.days.find(x=>x.date===$('v024Day').value),el=$('v024Detail');if(!d){el.textContent='検証可能な日がありません';return}
  el.innerHTML=`<div class="tablewrap"><table><thead><tr><th>抽出方法</th><th>上位3台</th><th>ペカ基準</th><th>＋1000枚</th><th>保留</th></tr></thead><tbody>${DISPLAY.map(([k,label])=>{const a=d.methods[k],v=a.filter(x=>x.result.state==='evaluated'),p=v.filter(x=>x.result.profit!==null);return `<tr><td>${safe(label)}</td><td>${a.map(x=>safe(x.machine)).join(' / ')}</td><td>${v.filter(x=>x.result.hit).length}/${v.length}</td><td>${p.filter(x=>x.result.profit).length}/${p.length}</td><td>${a.length-v.length}</td></tr>`}).join('')}</tbody></table></div>`;
 }
-function run(){try{report=compute();render()}catch(e){$('v024Status').textContent='検証エラー：'+e.message;console.error(e)}}
+function run(){try{report=compute();render();lastAnalyzedRows=lab.snapshots;lastAnalyzedLength=(lab.snapshots||[]).length}catch(e){$('v024Status').textContent='検証エラー：'+e.message;console.error(e)}}
 function download(name,content,mime){const url=URL.createObjectURL(new Blob([content],{type:mime})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1800)}
 function csv(){if(!report)return;const a=[['日付','方法','推奨台','合算的中','合算判定','差枚1000達成','差枚判定','未判定']];for(const d of report.days)for(const [k,label] of DISPLAY){const t=d.methods[k],v=t.filter(x=>x.result.state==='evaluated'),p=v.filter(x=>x.result.profit!==null);a.push([d.date,label,t.map(x=>x.machine).join('/'),v.filter(x=>x.result.hit).length,v.length,p.filter(x=>x.result.profit).length,p.length,t.length-v.length])}download('pekalog_v024_automatic_walkforward.csv','\ufeff'+a.map(r=>r.map(x=>'"'+String(x).replaceAll('"','""')+'"').join(',')).join('\r\n'),'text/csv;charset=utf-8')}
 const btn=document.createElement('button');btn.className='btn dark';btn.dataset.view='v024';btn.textContent='🔬 自動ログ検証';$('nav').appendChild(btn);
@@ -1809,8 +1822,19 @@ const panel=document.createElement('section');panel.className='view';panel.id='v
 document.querySelector('.wrap').insertBefore(panel,document.querySelector('.footer'));
 $('v024Refresh').onclick=run;$('v024Csv').onclick=csv;$('v024Day').onchange=renderDay;$('v024NamesSave').onclick=saveNames;$('v024NamesReset').onclick=resetNames;editNames();
 nav();const oldRender=renderAll;renderAll=function(){oldRender();schedule()};
-let queued=false;function schedule(){if(queued)return;queued=true;Promise.resolve().then(()=>{queued=false;const a=lab.snapshots||[],sig=a.length+'|'+a.reduce((s,r)=>s+(+r.ts||0),0)+'|'+a.reduce((s,r)=>s+(r.isFinal===true?1:0),0);if(sig===signature)return;signature=sig;run()})}
-Promise.resolve(labStoreInit).then(schedule).catch(schedule);schedule();
+let queued=false,lastAnalyzedRows=null,lastAnalyzedLength=-1;
+function schedule(){
+ const a=lab.snapshots||[],dirty=lastAnalyzedRows!==a||lastAnalyzedLength!==a.length;
+ if(!dirty)return;
+ if(!panel.classList.contains('active')){
+  $('v024Status').textContent='予想検証タブを開くと最新履歴で計算します。';
+  const peek=$('v243Rates');if(peek)peek.textContent='最新の検証結果は「予想検証」で確認してね';
+  return;
+ }
+ if(queued)return;queued=true;$('v024Status').textContent='最新の履歴を検証中…';
+ setTimeout(()=>{queued=false;if(!panel.classList.contains('active'))return;run()},0);
+}
+btn.addEventListener('click',()=>setTimeout(schedule,0));schedule();
 document.title='PEKALOG LAB v0.24.2｜総合評価・チャレンジ候補';const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.24.2｜総合評価・チャレンジ候補';
 })();
 </script>
@@ -2063,7 +2087,7 @@ $('v026Refresh').onclick=refresh;
 // Existing nav() owns view switches. Add a separate click listener so validation is refreshed on opening.
 if(typeof window.nav==='function')window.nav();
 btn.addEventListener('click',()=>{Promise.resolve().then(refresh)});
-refresh();document.title='PEKALOG LAB v0.26｜多角的総合評価';const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.26｜多角的総合評価';
+$('v026-status').textContent='タブを開くと最新履歴を計算します。';if($('v026HomePreview'))$('v026HomePreview').textContent='詳細を開くと最新履歴で計算します。';document.title='PEKALOG LAB v0.26｜多角的総合評価';const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.26｜多角的総合評価';
 })();
 </script>
 
@@ -2306,7 +2330,7 @@ document.getElementById('pekaAuditExport').onclick=()=>{
 // Keep audit in sync with imports and navigation without rewriting persistence.
 const previousRender=renderAll;renderAll=function(){previousRender();draw()};
 document.querySelector('#nav [data-view="data"]')?.addEventListener('click',draw);
-Promise.resolve(labStoreInit).then(draw,draw);draw();
+draw();
 document.title='PEKALOG LAB v0.29｜データ品質・検証改善';
 const ver=document.querySelector('header .ver');if(ver)ver.textContent='v0.29｜データ品質・検証改善';
 })();
@@ -2519,10 +2543,21 @@ button.addEventListener('click',()=>{
  button.classList.add('active');section.classList.add('active');render();
 });
 $('v32Recheck').addEventListener('click',render);
-function showVersion(){document.title='PEKALOG LAB v0.35｜機種別スコア';const v=document.querySelector('header .ver');if(v)v.textContent='v0.35｜機種別スコア'}
+function showVersion(){document.title='PEKALOG LAB v0.36｜軽量化';const v=document.querySelector('header .ver');if(v)v.textContent='v0.36｜軽量化'}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',showVersion,{once:true});else showVersion();
 })();
 </script>
 <!-- END PEKALOG LAB v0.32 -->
+<script id="peka-v036-performance">
+/* All existing render wrappers remain in place; cache lasts only for this synchronous draw. */
+(function(){
+ const previous=renderAll;
+ renderAll=function(){
+  if(pekaRenderMemo)return previous.apply(this,arguments);
+  pekaRenderMemo={};
+  try{return previous.apply(this,arguments)}finally{pekaRenderMemo=null}
+ };
+})();
+</script>
 </body>
 </html>
